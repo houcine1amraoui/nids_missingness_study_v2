@@ -1,0 +1,6 @@
+pandas>=1.5
+numpy>=1.23
+scikit-learn>=1.1
+matplotlib>=3.5
+pyarrow>=10
+xgboost>=2.0   # GPU model (device=cuda); torch is preinstalled on Colab
