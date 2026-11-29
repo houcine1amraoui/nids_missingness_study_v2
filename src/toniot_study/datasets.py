@@ -168,7 +168,125 @@ UNSW_NB15 = DatasetSpec(
     primary_group=None, key_features=None,  # both chosen by the builder audit (most important group)
     notes="UNSW-NB15 full CSVs UNSW-NB15_1..4.csv (no header, 49 columns); empty attack_cat = normal.")
 
-SPECS = {s.name: s for s in (TONIOT, UNSW_NB15)}
+# ---------------------------------------------------------------------------
+# CIC IoT-DIAD 2024, AD flow-based features (CICFlowMeter, 84 columns)
+# Label column is the CICFlowMeter placeholder 'NeedManualLabel' -> class from the folder path:
+#   <root>/<category>/<subtype>/<file>.pcap_Flow.csv  or  <root>/<category>/<file>.pcap_Flow.csv
+# ---------------------------------------------------------------------------
+DIAD_CATEGORIES = {"benign": "normal", "mirai": "mirai", "recon": "recon", "brute_forece": "brute_force",
+                   "brute_force": "brute_force", "bruteforce": "brute_force", "ddos": "ddos", "dos": "dos",
+                   "spoofing": "spoofing", "web_based": "web", "web-based": "web", "webbased": "web"}
+
+DIAD_GROUPS = {
+    "volume": {"num": ["flowduration", "totalfwdpacket", "totalbwdpackets", "totallengthoffwdpacket",
+                       "totallengthofbwdpacket", "subflowfwdpackets", "subflowfwdbytes",
+                       "subflowbwdpackets", "subflowbwdbytes", "fwdactdatapkts"],
+               "cat": ["protocol"]},
+    "pktlen": {"num": ["fwdpacketlengthmax", "fwdpacketlengthmin", "fwdpacketlengthmean",
+                       "fwdpacketlengthstd", "bwdpacketlengthmax", "bwdpacketlengthmin",
+                       "bwdpacketlengthmean", "bwdpacketlengthstd", "packetlengthmin", "packetlengthmax",
+                       "packetlengthmean", "packetlengthstd", "packetlengthvariance", "averagepacketsize",
+                       "fwdsegmentsizeavg", "bwdsegmentsizeavg", "fwdsegsizemin"], "cat": []},
+    "rate": {"num": ["flowbytes/s", "flowpackets/s", "fwdpackets/s", "bwdpackets/s", "down/upratio",
+                     "fwdbytes/bulkavg", "fwdpacket/bulkavg", "fwdbulkrateavg", "bwdbytes/bulkavg",
+                     "bwdpacket/bulkavg", "bwdbulkrateavg"], "cat": []},
+    "iat": {"num": ["flowiatmean", "flowiatstd", "flowiatmax", "flowiatmin", "fwdiattotal", "fwdiatmean",
+                    "fwdiatstd", "fwdiatmax", "fwdiatmin", "bwdiattotal", "bwdiatmean", "bwdiatstd",
+                    "bwdiatmax", "bwdiatmin", "activemean", "activestd", "activemax", "activemin",
+                    "idlemean", "idlestd", "idlemax", "idlemin"], "cat": []},
+    "flags": {"num": ["fwdpshflags", "bwdpshflags", "fwdurgflags", "bwdurgflags", "finflagcount",
+                      "synflagcount", "rstflagcount", "pshflagcount", "ackflagcount", "urgflagcount",
+                      "cwrflagcount", "eceflagcount", "fwdheaderlength", "bwdheaderlength"], "cat": []},
+    # TCP initial window sizes fingerprint the sending OS/device (cf. TTL in UNSW-NB15) -> flagged
+    "initwin": {"num": ["fwdinitwinbytes", "bwdinitwinbytes"], "cat": []},
+}
+DIAD_IDS = ["flowid", "srcip", "srcport", "dstip", "dstport"]
+_INF_TOKENS = {"Infinity", "-Infinity", "inf", "-inf", "Inf", "NaN", "nan", "infinity"}
+
+
+def diad_class_from_path(path: Path, level: str = "category") -> str:
+    """Category (or category/subtype) from the folder names; files directly in the category
+    folder take their subtype from the file name (e.g. Mirai-greeth_flood12.pcap_Flow.csv)."""
+    parts = list(Path(path).parts)
+    for i in range(len(parts) - 2, -1, -1):
+        key = parts[i].strip().lower()
+        if key in DIAD_CATEGORIES:
+            cat = DIAD_CATEGORIES[key]
+            if level == "category" or cat == "normal":
+                return cat
+            if i + 1 < len(parts) - 1:
+                sub = parts[i + 1]
+            else:
+                sub = re.sub(r"\d*(\.pcap.*|\.csv)$", "", Path(path).name)
+            sub = re.sub(r"[^a-z0-9]+", "_", sub.strip().lower()).strip("_")
+            return f"{cat}:{sub}"
+    raise ValueError(f"cannot infer class from path {path} (no known category folder)")
+
+
+def _diad_files(root: Path):
+    out = []
+    for p in sorted(Path(root).rglob("*.csv")):
+        try:
+            diad_class_from_path(p.relative_to(root))
+        except ValueError:
+            continue
+        if p.stat().st_size > 0:
+            out.append(p)
+    return out
+
+
+_DIAD_TS_FORMATS = ["%m/%d/%Y %I:%M:%S %p", "%d/%m/%Y %I:%M:%S %p", "%m/%d/%Y %H:%M:%S",
+                    "%d/%m/%Y %H:%M:%S", "%Y-%m-%d %H:%M:%S"]
+
+
+def _diad_ts(s: pd.Series) -> pd.Series:
+    best, rate = None, -1.0
+    for fmt in _DIAD_TS_FORMATS:
+        t = pd.to_datetime(s.str.strip(), format=fmt, errors="coerce")
+        r = t.notna().mean()
+        if r > rate:
+            best, rate = t, r
+        if r > 0.999:
+            break
+    # unix seconds as string (builder converts to numeric)
+    secs = (best - pd.Timestamp("1970-01-01")) // pd.Timedelta(seconds=1)  # unit-independent
+    return secs.astype("Int64").astype(str).where(best.notna(), "")
+
+
+def _make_diad_read(level: str):
+    def _read(path: Path, chunksize: int):
+        cls = diad_class_from_path(path, level)
+        try:
+            reader = pd.read_csv(path, dtype=str, keep_default_na=False, na_values=[], chunksize=chunksize,
+                                 encoding="utf-8-sig", encoding_errors="replace", low_memory=False)
+            for ch in reader:
+                ch.columns = norm_cols(ch.columns)
+                if "flowid" in ch:
+                    ch = ch[ch["flowid"] != "Flow ID"]  # repeated header lines
+                ch = ch.replace(dict.fromkeys(_INF_TOKENS, "-"))  # undefined rates -> structural
+                ch["timestamp"] = _diad_ts(ch["timestamp"])
+                ch["diad_class"] = cls
+                yield ch
+        except pd.errors.EmptyDataError:
+            return
+    return _read
+
+
+def _diad_spec(name, level):
+    return DatasetSpec(
+        name=name, groups=DIAD_GROUPS, id_cols=DIAD_IDS, extra_excluded=["label"],
+        flagged_groups=["initwin"], find_files=_diad_files, read_chunks=_make_diad_read(level),
+        target_col="diad_class", label_col=None, ts_col="timestamp",
+        normalize_target=lambda s: s.str.strip().str.lower(),
+        primary_group=None, key_features=None,
+        notes=f"CIC IoT-DIAD 2024 AD flow features (CICFlowMeter); class from folder path ({level}); "
+              "Infinity/NaN rates encoded as structural (-1); initwin group flagged.")
+
+
+CIC_DIAD = _diad_spec("cic_diad", "category")
+CIC_DIAD_SUBTYPE = _diad_spec("cic_diad_subtype", "subtype")
+
+SPECS = {s.name: s for s in (TONIOT, UNSW_NB15, CIC_DIAD, CIC_DIAD_SUBTYPE)}
 
 
 def get_spec(name: str) -> DatasetSpec:

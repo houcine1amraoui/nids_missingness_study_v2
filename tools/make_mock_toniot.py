@@ -200,3 +200,45 @@ def make_unsw(root, n_files=4, rows=15000):
 
 if __name__ == "__main__" and len(sys.argv) > 2 and sys.argv[2] == "--unsw":
     make_unsw(sys.argv[1])
+
+
+# ---------------------------------------------------------------- CIC IoT-DIAD ---
+DIAD_HDR = ['Flow ID', 'Src IP', 'Src Port', 'Dst IP', 'Dst Port', 'Protocol', 'Timestamp', 'Flow Duration', 'Total Fwd Packet', 'Total Bwd packets', 'Total Length of Fwd Packet', 'Total Length of Bwd Packet', 'Fwd Packet Length Max', 'Fwd Packet Length Min', 'Fwd Packet Length Mean', 'Fwd Packet Length Std', 'Bwd Packet Length Max', 'Bwd Packet Length Min', 'Bwd Packet Length Mean', 'Bwd Packet Length Std', 'Flow Bytes/s', 'Flow Packets/s', 'Flow IAT Mean', 'Flow IAT Std', 'Flow IAT Max', 'Flow IAT Min', 'Fwd IAT Total', 'Fwd IAT Mean', 'Fwd IAT Std', 'Fwd IAT Max', 'Fwd IAT Min', 'Bwd IAT Total', 'Bwd IAT Mean', 'Bwd IAT Std', 'Bwd IAT Max', 'Bwd IAT Min', 'Fwd PSH Flags', 'Bwd PSH Flags', 'Fwd URG Flags', 'Bwd URG Flags', 'Fwd Header Length', 'Bwd Header Length', 'Fwd Packets/s', 'Bwd Packets/s', 'Packet Length Min', 'Packet Length Max', 'Packet Length Mean', 'Packet Length Std', 'Packet Length Variance', 'FIN Flag Count', 'SYN Flag Count', 'RST Flag Count', 'PSH Flag Count', 'ACK Flag Count', 'URG Flag Count', 'CWR Flag Count', 'ECE Flag Count', 'Down/Up Ratio', 'Average Packet Size', 'Fwd Segment Size Avg', 'Bwd Segment Size Avg', 'Fwd Bytes/Bulk Avg', 'Fwd Packet/Bulk Avg', 'Fwd Bulk Rate Avg', 'Bwd Bytes/Bulk Avg', 'Bwd Packet/Bulk Avg', 'Bwd Bulk Rate Avg', 'Subflow Fwd Packets', 'Subflow Fwd Bytes', 'Subflow Bwd Packets', 'Subflow Bwd Bytes', 'FWD Init Win Bytes', 'Bwd Init Win Bytes', 'Fwd Act Data Pkts', 'Fwd Seg Size Min', 'Active Mean', 'Active Std', 'Active Max', 'Active Min', 'Idle Mean', 'Idle Std', 'Idle Max', 'Idle Min', 'Label']
+DIAD_TREE = {"benign": ["BenignTraffic{}.pcap_Flow.csv"] * 2, "Mirai": ["Mirai-greeth_flood{}.pcap_Flow.csv"] * 3,
+             "Recon/VulnerabilityScan": ["VulnerabilityScan{}.pcap_Flow.csv"], "brute_forece": ["DictionaryBruteForce{}.pcap_Flow.csv"],
+             "ddos/DDoS ICMP Flood": ["DDoS-ICMP_Flood{}.pcap_Flow.csv"] * 2, "dos/DoS SYN Flood": ["DoS-SYN_Flood{}.pcap_Flow.csv"] * 2,
+             "dos/DoS-TCP_Flood": ["DoS-TCP_Flood{}.pcap_Flow.csv"], "spoofing/ARP Spoofing": ["MITM-ArpSpoofing{}.pcap_Flow.csv"],
+             "web_based/XSS": ["XSS{}.pcap_Flow.csv"]}
+
+
+def make_diad(root, rows=3000):
+    root = Path(root)
+    t0 = pd.Timestamp("2023-12-01 09:00:00")
+    for ci, (folder, names) in enumerate(DIAD_TREE.items()):
+        d = root / folder; d.mkdir(parents=True, exist_ok=True)
+        for j, nm in enumerate(names):
+            p = d / nm.format(j if j else "")
+            if folder == "dos/DoS-TCP_Flood":
+                p.write_bytes(b""); continue  # empty file like the real one
+            n = rows
+            bg = rng.random(n) < (0.0 if folder == "benign" else 0.3)  # background in attack captures
+            src = np.where(bg | (folder == "benign"), "192.168.137." + rng.integers(2, 40, n).astype(str), f"192.168.137.{200 + ci}")
+            dst = np.where(bg | (folder == "benign"), "69.168.130." + rng.integers(1, 9, n).astype(str), "192.168.137.10")
+            df = pd.DataFrame({c: np.round(rng.exponential(1 + ci * (~bg), n), 3).astype(str) for c in DIAD_HDR})
+            df["Src IP"], df["Dst IP"] = src, dst
+            df["Src Port"] = rng.integers(1024, 65000, n).astype(str)
+            df["Dst Port"] = np.where(bg | (folder == "benign"), "443", rng.choice(["80", "22", "0"], n))
+            df["Protocol"] = np.where(folder.startswith("ddos/DDoS ICMP"), "1", rng.choice(["6", "17"], n))
+            df["Flow ID"] = df["Src IP"] + "-" + df["Dst IP"] + "-" + df["Src Port"] + "-" + df["Dst Port"] + "-" + df["Protocol"]
+            ts = t0 + pd.Timedelta(hours=ci) + pd.to_timedelta(rng.integers(0, 3000, n), unit="s")
+            df["Timestamp"] = ts.strftime("%m/%d/%Y %I:%M:%S %p")
+            df.loc[df.sample(frac=0.02, random_state=j).index, "Flow Bytes/s"] = "Infinity"
+            df.loc[df.sample(frac=0.01, random_state=j + 1).index, "Flow Packets/s"] = "NaN"
+            df["Label"] = "NeedManualLabel"
+            df = pd.concat([df, df.sample(n // 4, random_state=j)])  # CICFlowMeter-style duplicates
+            df.to_csv(p, index=False)
+    print("mock CIC IoT-DIAD written to", root)
+
+
+if __name__ == "__main__" and len(sys.argv) > 2 and sys.argv[2] == "--diad":
+    make_diad(sys.argv[1])

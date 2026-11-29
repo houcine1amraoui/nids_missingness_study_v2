@@ -128,6 +128,7 @@ Presets `quick_gpu` / `main_gpu` run the grids with `xgb` + `mlp`. The device us
 | Dataset | `--dataset` | Files expected under `--data-root` | Notes |
 |---|---|---|---|
 | TON_IoT network flows | `toniot` (default) | `Network_dataset_*.csv` | Zeek; groups conn / dns / ssl / http / weird |
+| CIC IoT-DIAD 2024 (AD flow features) | `cic_diad` (8 categories) / `cic_diad_subtype` | `<category>/[<subtype>/]*.pcap_Flow.csv` | CICFlowMeter, 84 columns; class from the folder (Label = NeedManualLabel); `Infinity`/`NaN` rates → structural; groups volume / pktlen / rate / iat / flags; **initwin** flagged. Run `scripts/diad_label_check.py` first (background traffic in attack captures) |
 | UNSW-NB15 | `unsw_nb15` | `UNSW-NB15_1.csv` … `_4.csv` (+ `NUSW-NB15_features.csv`) | Argus + Bro, no header, 49 columns; groups basic / content / timing / app; **ttl** and **context** (`ct_*`) groups kept out of the model by default (suspected shortcuts; `--include-groups ttl context` to override) |
 
 The builder now runs a **leakage / signal audit** on the de-duplicated sample (`<out>.audit.md`): identifier-only,
