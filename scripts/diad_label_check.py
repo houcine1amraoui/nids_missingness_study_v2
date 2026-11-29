@@ -20,9 +20,11 @@ from pathlib import Path
 import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from toniot_study.datasets import _diad_files, diad_class_from_path, norm_cols  # noqa: E402
+from toniot_study.datasets import (DIAD_GROUPS, DIAD_IDS, _diad_files, diad_class_from_path,  # noqa: E402
+                                   diad_columns)
 
-USE = ["Src IP", "Dst IP", "Dst Port", "Protocol", "Timestamp"]
+NEED = ["srcip", "dstip", "dstport", "protocol", "timestamp"]
+EXPECTED = set(DIAD_IDS) | {"timestamp", "label"} | {c for g in DIAD_GROUPS.values() for c in g["num"] + g["cat"]}
 
 
 def main():
@@ -39,17 +41,36 @@ def main():
     st = defaultdict(lambda: {"flows": 0, "files": 0, "src": Counter(), "dst": Counter(),
                               "dport": Counter(), "proto": Counter(), "tuples": Counter(),
                               "ts_first": None, "ts_last": None, "ts_alt_first": None, "ts_alt_last": None})
+    schemas, issues = Counter(), []
+    schema_files = defaultdict(list)
     for f in files:
         cls = diad_class_from_path(f.relative_to(root), a.level)
+        rel = str(f.relative_to(root))
+        try:
+            raw_cols = list(pd.read_csv(f, nrows=0, encoding="utf-8-sig", encoding_errors="replace").columns)
+        except pd.errors.EmptyDataError:
+            issues.append({"file": rel, "problem": "empty file", "columns": ""}); continue
+        cols = diad_columns(raw_cols)
+        sig = tuple(cols)
+        missing = [c for c in NEED if c not in cols]
+        if not missing:
+            schemas[sig] += 1
+            schema_files[sig].append(rel)
+        if missing:
+            issues.append({"file": rel, "problem": f"missing {missing}",
+                           "columns": " | ".join(map(str, raw_cols[:12])) + (" ..." if len(raw_cols) > 12 else "")})
+            print(f"  SKIPPED {rel}: missing {missing}; first columns: {raw_cols[:8]}")
+            continue
+        keep = [raw_cols[i] for i, c in enumerate(cols) if c in NEED]
         s = st[cls]
         s["files"] += 1
         n = 0
         try:
-            it = pd.read_csv(f, dtype=str, keep_default_na=False, chunksize=200_000, usecols=lambda c: c.strip() in USE,
+            it = pd.read_csv(f, dtype=str, keep_default_na=False, chunksize=200_000, usecols=keep,
                              encoding="utf-8-sig", encoding_errors="replace", low_memory=False)
             for ch in it:
-                ch.columns = norm_cols(ch.columns)
-                ch = ch[ch["srcip"] != "Src IP"]
+                ch.columns = diad_columns(ch.columns)
+                ch = ch[ch["srcip"].str.strip().str.lower() != "src ip"]
                 if a.max_rows_per_file and n + len(ch) > a.max_rows_per_file:
                     ch = ch.iloc[: a.max_rows_per_file - n]
                 n += len(ch)
@@ -92,7 +113,6 @@ def main():
         js[cls] = rec
     df = pd.DataFrame(rows)
     Path(a.out).parent.mkdir(parents=True, exist_ok=True)
-    Path(a.out + ".json").write_text(json.dumps(js, indent=2))
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
     from toniot_study.report import md_table
     md = ["# CIC IoT-DIAD 2024 — label check (folder classes)",
@@ -105,6 +125,22 @@ def main():
           "## Top hosts and ports", md_table(df[["class", "top_src", "top_dst", "top_dport"]]),
           "## Time ranges (two readings of the timestamp format)",
           md_table(df[["class", "first (MM/DD)", "last (MM/DD)", "first (DD/MM)", "last (DD/MM)"]])]
+    # schema report
+    ref = max(schemas, key=schemas.get) if schemas else ()
+    sch_rows = []
+    for i, (sig, nfiles) in enumerate(schemas.most_common()):
+        sch_rows.append({"schema": i + 1, "files": nfiles, "n_columns": len(sig),
+                         "not_in_adapter": ", ".join(c for c in sig if c not in EXPECTED) or "-",
+                         "adapter_columns_missing": ", ".join(sorted(c for c in EXPECTED - set(sig))) or "-",
+                         "example_file": schema_files[sig][0]})
+    md += ["## Column layouts (after name normalisation)",
+           f"{len(schemas)} distinct layout(s). The build needs every adapter column; layouts with missing "
+           "columns must be mapped before building.\n", md_table(pd.DataFrame(sch_rows))]
+    if issues:
+        md += ["## Files skipped", md_table(pd.DataFrame(issues))]
+    js["_schemas"] = sch_rows
+    js["_skipped"] = issues
+    Path(a.out + ".json").write_text(json.dumps(js, indent=2, default=str))
     Path(a.out + ".md").write_text("\n".join(md) + "\n")
     print(f"\nWritten {a.out}.md and {a.out}.json")
 

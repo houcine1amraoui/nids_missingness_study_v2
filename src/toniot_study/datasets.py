@@ -201,6 +201,32 @@ DIAD_GROUPS = {
     "initwin": {"num": ["fwdinitwinbytes", "bwdinitwinbytes"], "cat": []},
 }
 DIAD_IDS = ["flowid", "srcip", "srcport", "dstip", "dstport"]
+
+# Older CICFlowMeter (CIC-IDS2017-style) column names, after norm_cols -> names used above
+DIAD_ALIASES = {
+    "sourceip": "srcip", "src_ip": "srcip", "sourceport": "srcport", "src_port": "srcport",
+    "destinationip": "dstip", "dst_ip": "dstip", "destinationport": "dstport", "dst_port": "dstport",
+    "totalfwdpackets": "totalfwdpacket", "totalbackwardpackets": "totalbwdpackets",
+    "totallengthoffwdpackets": "totallengthoffwdpacket", "totallengthofbwdpackets": "totallengthofbwdpacket",
+    "minpacketlength": "packetlengthmin", "maxpacketlength": "packetlengthmax",
+    "avgfwdsegmentsize": "fwdsegmentsizeavg", "avgbwdsegmentsize": "bwdsegmentsizeavg",
+    "fwdavgbytes/bulk": "fwdbytes/bulkavg", "fwdavgpackets/bulk": "fwdpacket/bulkavg",
+    "fwdavgbulkrate": "fwdbulkrateavg", "bwdavgbytes/bulk": "bwdbytes/bulkavg",
+    "bwdavgpackets/bulk": "bwdpacket/bulkavg", "bwdavgbulkrate": "bwdbulkrateavg",
+    "init_win_bytes_forward": "fwdinitwinbytes", "init_win_bytes_backward": "bwdinitwinbytes",
+    "act_data_pkt_fwd": "fwdactdatapkts", "min_seg_size_forward": "fwdsegsizemin",
+    "cweflagcount": "cwrflagcount", "totalbwdpacket": "totalbwdpackets",
+}
+
+
+def diad_columns(cols) -> list[str]:
+    """Normalise CICFlowMeter column names (any version) to the names used in DIAD_GROUPS."""
+    out = [DIAD_ALIASES.get(c, c) for c in norm_cols(cols)]
+    seen, res = set(), []
+    for c in out:  # duplicated names (e.g. 'Fwd Header Length.1') -> keep the first
+        res.append(c if c not in seen else c + "__dup")
+        seen.add(c)
+    return res
 _INF_TOKENS = {"Infinity", "-Infinity", "inf", "-inf", "Inf", "NaN", "nan", "infinity"}
 
 
@@ -260,7 +286,7 @@ def _make_diad_read(level: str):
             reader = pd.read_csv(path, dtype=str, keep_default_na=False, na_values=[], chunksize=chunksize,
                                  encoding="utf-8-sig", encoding_errors="replace", low_memory=False)
             for ch in reader:
-                ch.columns = norm_cols(ch.columns)
+                ch.columns = diad_columns(ch.columns)
                 if "flowid" in ch:
                     ch = ch[ch["flowid"] != "Flow ID"]  # repeated header lines
                 ch = ch.replace(dict.fromkeys(_INF_TOKENS, "-"))  # undefined rates -> structural
