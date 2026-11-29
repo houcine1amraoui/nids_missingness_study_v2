@@ -311,7 +311,10 @@ _BG_KEY = ["srcip", "dstip", "dstport", "protocol"]
 
 
 def _bg_keys(df: pd.DataFrame) -> pd.Series:
-    return df[_BG_KEY].apply(lambda c: c.str.strip()).agg("|".join, axis=1)
+    k = df[_BG_KEY[0]].str.strip()
+    for c in _BG_KEY[1:]:
+        k = k + "|" + df[c].str.strip()  # vectorised (row-wise join is too slow on ~20M flows)
+    return k
 
 
 class _DiadSource:
