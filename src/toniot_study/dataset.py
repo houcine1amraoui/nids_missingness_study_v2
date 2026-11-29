@@ -221,6 +221,7 @@ def build_dataset(data_root, out_path, dataset: str = "toniot", cap: int = 50_00
                                                              if g not in include_groups]},
         "label_type_inconsistent_rows": inconsistent,
         "global": stats,
+        "source_filter_per_class": getattr(getattr(spec.find_files, "__self__", None), "stats", None),
         "sample_conflicting_rows_before_policy": n_conf,
         "unparseable_numeric_cells": bad,
         "final_rows_per_class": out[TARGET].value_counts().to_dict(),

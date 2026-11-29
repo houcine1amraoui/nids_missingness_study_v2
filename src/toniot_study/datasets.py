@@ -261,8 +261,36 @@ def _diad_files(root: Path):
     return out
 
 
-_DIAD_TS_FORMATS = ["%m/%d/%Y %I:%M:%S %p", "%d/%m/%Y %I:%M:%S %p", "%m/%d/%Y %H:%M:%S",
-                    "%d/%m/%Y %H:%M:%S", "%Y-%m-%d %H:%M:%S"]
+# The 84 CICFlowMeter columns in file order (used for files saved without a header row)
+DIAD_RAW_COLUMNS = ['Flow ID', 'Src IP', 'Src Port', 'Dst IP', 'Dst Port', 'Protocol', 'Timestamp', 'Flow Duration', 'Total Fwd Packet', 'Total Bwd packets', 'Total Length of Fwd Packet', 'Total Length of Bwd Packet', 'Fwd Packet Length Max', 'Fwd Packet Length Min', 'Fwd Packet Length Mean', 'Fwd Packet Length Std', 'Bwd Packet Length Max', 'Bwd Packet Length Min', 'Bwd Packet Length Mean', 'Bwd Packet Length Std', 'Flow Bytes/s', 'Flow Packets/s', 'Flow IAT Mean', 'Flow IAT Std', 'Flow IAT Max', 'Flow IAT Min', 'Fwd IAT Total', 'Fwd IAT Mean', 'Fwd IAT Std', 'Fwd IAT Max', 'Fwd IAT Min', 'Bwd IAT Total', 'Bwd IAT Mean', 'Bwd IAT Std', 'Bwd IAT Max', 'Bwd IAT Min', 'Fwd PSH Flags', 'Bwd PSH Flags', 'Fwd URG Flags', 'Bwd URG Flags', 'Fwd Header Length', 'Bwd Header Length', 'Fwd Packets/s', 'Bwd Packets/s', 'Packet Length Min', 'Packet Length Max', 'Packet Length Mean', 'Packet Length Std', 'Packet Length Variance', 'FIN Flag Count', 'SYN Flag Count', 'RST Flag Count', 'PSH Flag Count', 'ACK Flag Count', 'URG Flag Count', 'CWR Flag Count', 'ECE Flag Count', 'Down/Up Ratio', 'Average Packet Size', 'Fwd Segment Size Avg', 'Bwd Segment Size Avg', 'Fwd Bytes/Bulk Avg', 'Fwd Packet/Bulk Avg', 'Fwd Bulk Rate Avg', 'Bwd Bytes/Bulk Avg', 'Bwd Packet/Bulk Avg', 'Bwd Bulk Rate Avg', 'Subflow Fwd Packets', 'Subflow Fwd Bytes', 'Subflow Bwd Packets', 'Subflow Bwd Bytes', 'FWD Init Win Bytes', 'Bwd Init Win Bytes', 'Fwd Act Data Pkts', 'Fwd Seg Size Min', 'Active Mean', 'Active Std', 'Active Max', 'Active Min', 'Idle Mean', 'Idle Std', 'Idle Max', 'Idle Min', 'Label']
+_IP_FLOWID = re.compile(r"^\s*\d{1,3}(\.\d{1,3}){3}-")
+
+
+def diad_layout(path: Path):
+    """('header', raw_cols) | ('noheader', DIAD_RAW_COLUMNS) | ('bad', raw_cols) | ('empty', [])."""
+    try:
+        raw = list(pd.read_csv(path, nrows=0, encoding="utf-8-sig", encoding_errors="replace").columns)
+    except pd.errors.EmptyDataError:
+        return "empty", []
+    cols = diad_columns(raw)
+    if all(c in cols for c in ("srcip", "dstip", "dstport", "protocol", "timestamp")):
+        return "header", raw
+    if raw and _IP_FLOWID.match(str(raw[0])) and len(raw) == len(DIAD_RAW_COLUMNS):
+        return "noheader", list(DIAD_RAW_COLUMNS)
+    return "bad", raw
+
+
+# Folder classes whose flows are dominated by the attack itself (label check, 2026-11-29):
+# <1% of flows share a (src, dst, dport, proto) tuple with the benign captures and 85-99% touch
+# hosts absent from benign traffic. The other folders are mostly background traffic: ICMP, GRE
+# (Mirai greeth) and ARP are not TCP/UDP flows in CICFlowMeter, and the low-volume web/brute-force/
+# recon/spoofing captures are dominated by DNS/HTTPS/device-cloud traffic (ports 53/443/32100).
+DIAD_CLEAN_CLASSES = ["normal", "dos:dos_syn_flood", "dos:dos_udp_flood", "dos:dos_http_flood",
+                      "ddos:ddos_ack_fragmentation", "ddos:ddos_http_flood"]
+
+# Day-first: the captures use DD/MM/YYYY (e.g. 22/07/2022). Month-first is a last resort only.
+_DIAD_TS_FORMATS = ["%d/%m/%Y %I:%M:%S %p", "%d/%m/%Y %H:%M:%S", "%Y-%m-%d %H:%M:%S",
+                    "%m/%d/%Y %I:%M:%S %p", "%m/%d/%Y %H:%M:%S"]
 
 
 def _diad_ts(s: pd.Series) -> pd.Series:
@@ -279,40 +307,85 @@ def _diad_ts(s: pd.Series) -> pd.Series:
     return secs.astype("Int64").astype(str).where(best.notna(), "")
 
 
-def _make_diad_read(level: str):
-    def _read(path: Path, chunksize: int):
-        cls = diad_class_from_path(path, level)
-        try:
-            reader = pd.read_csv(path, dtype=str, keep_default_na=False, na_values=[], chunksize=chunksize,
-                                 encoding="utf-8-sig", encoding_errors="replace", low_memory=False)
-            for ch in reader:
-                ch.columns = diad_columns(ch.columns)
-                if "flowid" in ch:
-                    ch = ch[ch["flowid"] != "Flow ID"]  # repeated header lines
-                ch = ch.replace(dict.fromkeys(_INF_TOKENS, "-"))  # undefined rates -> structural
-                ch["timestamp"] = _diad_ts(ch["timestamp"])
-                ch["diad_class"] = cls
-                yield ch
-        except pd.errors.EmptyDataError:
+_BG_KEY = ["srcip", "dstip", "dstport", "protocol"]
+
+
+def _bg_keys(df: pd.DataFrame) -> pd.Series:
+    return df[_BG_KEY].apply(lambda c: c.str.strip()).agg("|".join, axis=1)
+
+
+class _DiadSource:
+    """File finder + chunk reader for one DIAD variant (class level, optional class filter and
+    removal of background flows: flows in attack captures whose (src IP, dst IP, dst port, protocol)
+    also occurs in the benign captures)."""
+
+    def __init__(self, level: str, keep=None, bg_filter=False):
+        self.level, self.keep, self.bg_filter = level, (set(keep) if keep else None), bg_filter
+        self.benign_keys: set = set()
+        self.stats: dict = {}
+
+    def find_files(self, root: Path):
+        files = [p for p in _diad_files(root)
+                 if self.keep is None or diad_class_from_path(p.relative_to(root), self.level) in self.keep]
+        if self.bg_filter:
+            for p in files:
+                if diad_class_from_path(p.relative_to(root), self.level) == "normal":
+                    for ch in self._raw_chunks(p, 500_000):
+                        self.benign_keys.update(_bg_keys(ch).unique())
+            print(f"  background filter: {len(self.benign_keys):,} benign (src, dst, dport, proto) tuples")
+        return files
+
+    @staticmethod
+    def _raw_chunks(path: Path, chunksize: int):
+        kind, cols = diad_layout(path)
+        if kind in ("empty", "bad"):
+            if kind == "bad":
+                print(f"  SKIPPED {path.name}: unrecognised columns {cols[:6]}")
             return
-    return _read
+        kw = dict(header=None, names=cols) if kind == "noheader" else {}
+        reader = pd.read_csv(path, dtype=str, keep_default_na=False, na_values=[], chunksize=chunksize,
+                             encoding="utf-8-sig", encoding_errors="replace", low_memory=False, **kw)
+        for ch in reader:
+            ch.columns = diad_columns(ch.columns)
+            if "flowid" in ch:
+                ch = ch[ch["flowid"].str.strip().str.lower() != "flow id"]  # repeated header lines
+            yield ch
+
+    def read_chunks(self, path: Path, chunksize: int):
+        cls = diad_class_from_path(path, self.level)
+        st = self.stats.setdefault(cls, {"read": 0, "background_removed": 0})
+        for ch in self._raw_chunks(path, chunksize):
+            st["read"] += len(ch)
+            if self.bg_filter and cls != "normal" and self.benign_keys:
+                bg = _bg_keys(ch).isin(self.benign_keys)
+                st["background_removed"] += int(bg.sum())
+                ch = ch[~bg.to_numpy()]
+            ch = ch.replace(dict.fromkeys(_INF_TOKENS, "-"))  # undefined rates -> structural
+            ch["timestamp"] = _diad_ts(ch["timestamp"])
+            ch["diad_class"] = cls
+            yield ch
 
 
-def _diad_spec(name, level):
+def _diad_spec(name, level, keep=None, bg_filter=False, extra_note=""):
+    src = _DiadSource(level, keep, bg_filter)
     return DatasetSpec(
         name=name, groups=DIAD_GROUPS, id_cols=DIAD_IDS, extra_excluded=["label"],
-        flagged_groups=["initwin"], find_files=_diad_files, read_chunks=_make_diad_read(level),
+        flagged_groups=["initwin"], find_files=src.find_files, read_chunks=src.read_chunks,
         target_col="diad_class", label_col=None, ts_col="timestamp",
         normalize_target=lambda s: s.str.strip().str.lower(),
         primary_group=None, key_features=None,
         notes=f"CIC IoT-DIAD 2024 AD flow features (CICFlowMeter); class from folder path ({level}); "
-              "Infinity/NaN rates encoded as structural (-1); initwin group flagged.")
+              "Infinity/NaN rates encoded as structural (-1); initwin group flagged." + extra_note)
 
 
 CIC_DIAD = _diad_spec("cic_diad", "category")
 CIC_DIAD_SUBTYPE = _diad_spec("cic_diad_subtype", "subtype")
+CIC_DIAD_CLEAN = _diad_spec(
+    "cic_diad_clean", "subtype", keep=DIAD_CLEAN_CLASSES, bg_filter=True,
+    extra_note=" Clean label set: benign + the 5 flood folders whose flows are attack-dominated; "
+               "flows sharing a (src, dst, dport, proto) tuple with benign captures removed from attack classes.")
 
-SPECS = {s.name: s for s in (TONIOT, UNSW_NB15, CIC_DIAD, CIC_DIAD_SUBTYPE)}
+SPECS = {s.name: s for s in (TONIOT, UNSW_NB15, CIC_DIAD, CIC_DIAD_SUBTYPE, CIC_DIAD_CLEAN)}
 
 
 def get_spec(name: str) -> DatasetSpec:

@@ -21,7 +21,7 @@ import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from toniot_study.datasets import (DIAD_GROUPS, DIAD_IDS, _diad_files, diad_class_from_path,  # noqa: E402
-                                   diad_columns)
+                                   diad_columns, diad_layout)
 
 NEED = ["srcip", "dstip", "dstport", "protocol", "timestamp"]
 EXPECTED = set(DIAD_IDS) | {"timestamp", "label"} | {c for g in DIAD_GROUPS.values() for c in g["num"] + g["cat"]}
@@ -46,10 +46,12 @@ def main():
     for f in files:
         cls = diad_class_from_path(f.relative_to(root), a.level)
         rel = str(f.relative_to(root))
-        try:
-            raw_cols = list(pd.read_csv(f, nrows=0, encoding="utf-8-sig", encoding_errors="replace").columns)
-        except pd.errors.EmptyDataError:
+        kind, raw_cols = diad_layout(f)
+        if kind == "empty":
             issues.append({"file": rel, "problem": "empty file", "columns": ""}); continue
+        if kind == "noheader":
+            issues.append({"file": rel, "problem": "no header row - read with the standard 84 column names "
+                           "(included)", "columns": ""})
         cols = diad_columns(raw_cols)
         sig = tuple(cols)
         missing = [c for c in NEED if c not in cols]
@@ -66,8 +68,9 @@ def main():
         s["files"] += 1
         n = 0
         try:
+            hk = dict(header=None, names=raw_cols) if kind == "noheader" else {}
             it = pd.read_csv(f, dtype=str, keep_default_na=False, chunksize=200_000, usecols=keep,
-                             encoding="utf-8-sig", encoding_errors="replace", low_memory=False)
+                             encoding="utf-8-sig", encoding_errors="replace", low_memory=False, **hk)
             for ch in it:
                 ch.columns = diad_columns(ch.columns)
                 ch = ch[ch["srcip"].str.strip().str.lower() != "src ip"]
@@ -137,7 +140,7 @@ def main():
            f"{len(schemas)} distinct layout(s). The build needs every adapter column; layouts with missing "
            "columns must be mapped before building.\n", md_table(pd.DataFrame(sch_rows))]
     if issues:
-        md += ["## Files skipped", md_table(pd.DataFrame(issues))]
+        md += ["## Files skipped or read specially", md_table(pd.DataFrame(issues))]
     js["_schemas"] = sch_rows
     js["_skipped"] = issues
     Path(a.out + ".json").write_text(json.dumps(js, indent=2, default=str))
