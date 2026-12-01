@@ -26,6 +26,7 @@ from sklearn.metrics import accuracy_score, f1_score, recall_score
 from .features import KEY_FEATURES, LABEL, TARGET
 from .missingness import make_mask, apply_mask
 from .recovery import STRATEGIES, Encoder, Imputer, parse_strategy
+from .strong_imputers import STRONG
 from .models import MODELS, make_model as _make_model
 from .gpu import device_info, resolve_device
 
@@ -69,6 +70,21 @@ PRESETS.update({
 PRESETS.update({
     # GPU models (XGBoost device=cuda, PyTorch MLP) on the main grid
     "main_gpu": dict(PRESETS["main"], models=["xgb", "mlp"]),
+    # WP4: strong model-based imputers vs the best simple ones (median, knn) on the scenarios
+    # where something is left in the row to impute from (bursts lose whole rows -> excluded)
+    "strong": dict(models=["dt", "rf", "hgb", "xgb", "mlp"], seeds=[0, 1, 2],
+                   rates=[0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6],
+                   scenarios=["mcar", "mnar", "group:@primary", "group:@second", "burst:@primary",
+                              "feature:@k1", "feature:@k2", "feature:@k3"],
+                   strategies=["median", "knn"] + STRONG, inject=["test"]),
+    "strong_quick": dict(models=["dt", "hgb"], seeds=[0], rates=[0.0, 0.2, 0.4, 0.6],
+                         scenarios=["mcar", "group:@primary", "feature:@k1"],
+                         strategies=["median", "knn"] + STRONG, inject=["test"]),
+    # WP4b: the same imputers when the training data also has 30% missing cells
+    "strong_train30": dict(models=["dt", "hgb", "xgb"], seeds=[0, 1, 2],
+                           rates=[0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6],
+                           scenarios=["mcar", "group:@primary"],
+                           strategies=["median", "knn"] + STRONG, inject=["train@0.3"]),
     "quick_gpu": dict(PRESETS["quick"], models=["xgb", "mlp"]),
 })
 
@@ -106,6 +122,7 @@ class ExpConfig:
     min_eval_rows_major: int = 500       # classes with fewer eval rows are left out of macro_f1_major
     device: str = "auto"                 # auto | cuda | cpu  (xgb, mlp, torch KNN)
     knn_backend: str = "auto"            # auto (torch on CUDA, else sklearn) | torch | sklearn
+    strong_fit_rows: int = 20000         # training rows used to fit mice / missforest (dae: >= 50k)
 
     @classmethod
     def from_preset(cls, name, **kw):
@@ -157,6 +174,12 @@ class Runner:
             log(f"Resuming: {len(self.done)} runs already in {self.res_path.name}")
         self.buffer: list[dict] = []
         self._train_mask_key, self._train_mask = None, None
+        # imputers are model-independent: fit once per training mask, impute the test set once per
+        # (seed, scenario, rate) and reuse for every model (matters for mice / missforest / dae)
+        self.imp_cache: dict = {}
+        self._imp_gen = None
+        self.te_cache: dict = {}
+        self._te_gen = None
         for s_ in cfg.strategies:
             parse_strategy(s_)
         for i_ in cfg.inject:
@@ -238,6 +261,26 @@ class Runner:
         if key is not None:
             self.cache[key] = m
         return m, dt
+
+    def _imputer(self, strat, cols, seed, train_key, Xtr_m):
+        """Fitted imputer (cached per training mask) + lazily imputed training matrix."""
+        c = self.cfg
+        if self._imp_gen != train_key:
+            self.imp_cache, self._imp_gen = {}, train_key
+        k = (strat, tuple(cols))
+        if k not in self.imp_cache:
+            t0 = time.time()
+            imp = Imputer(strat, [x for x in self.cat if x in cols], c.knn_ref, seed,
+                          c.knn_backend, c.device, c.strong_fit_rows).fit(Xtr_m[cols])
+            fit_t = time.time() - t0
+            box = {}
+
+            def xtr_t(imp=imp, box=box):
+                if "v" not in box:
+                    box["v"] = imp.transform(Xtr_m[cols], self.ts_tr)
+                return box["v"]
+            self.imp_cache[k] = (imp, fit_t, {"Xtr_t": xtr_t})
+        return self.imp_cache[k]
 
     def _record(self, rec):
         self.buffer.append(rec)
@@ -327,39 +370,48 @@ class Runner:
             else:
                 cols = [col for col in cols if col not in dropped]
         base_strat, _ = parse_strategy(strat)
+        if mode == "test":
+            train_key = ("test", seed)
+        elif mode == "both":
+            train_key = (inject, seed, scen, rate)
+        else:
+            train_key = (inject, seed, scen)
+        imp, imp_fit_s, imp_ref = self._imputer(strat, cols, seed, train_key, Xtr_m)
         if mode == "train_fixed":
-            # imputer + model depend only on the (fixed) training mask -> cache both
+            # model depends only on the (fixed) training mask -> cache it across test rates
             pk = ("pair", inject, model, seed, scen, strat, tuple(cols))
             if pk in self.cache:
-                imp, m = self.cache[pk]
+                m = self.cache[pk]
                 fit_s = 0.0
             else:
-                imp = Imputer(strat, [x for x in self.cat if x in cols], c.knn_ref, seed,
-                              c.knn_backend, c.device).fit(Xtr_m[cols])
-                Xtr_t = imp.transform(Xtr_m[cols], self.ts_tr)
-                m, fit_s = self._fit(model, seed, Xtr_t, self.ytr, None)
+                m, fit_s = self._fit(model, seed, imp_ref["Xtr_t"](), self.ytr, None)
                 self.cache = {k: v for k, v in self.cache.items()
                               if not (k[0] == "pair" and k[4] != scen)}  # keep memory bounded
-                self.cache[pk] = (imp, m)
+                self.cache[pk] = m
         else:
-            imp = Imputer(strat, [x for x in self.cat if x in cols], c.knn_ref, seed,
-                              c.knn_backend, c.device).fit(Xtr_m[cols])
-            Xtr_t = imp.transform(Xtr_m[cols], self.ts_tr)
-            if mode == "test":
-                cache_key = (model, seed, tuple(cols), base_strat == "indicator")
+            cache_key = (model, seed, tuple(cols), base_strat == "indicator") if mode == "test" else None
+            if cache_key is not None and cache_key in self.cache:
+                m, fit_s = self.cache[cache_key], 0.0
             else:
-                cache_key = None
-            m, fit_s = self._fit(model, seed, Xtr_t, self.ytr, cache_key)
+                m, fit_s = self._fit(model, seed, imp_ref["Xtr_t"](), self.ytr, cache_key)
+        gen = (inject, seed, scen, rate)
+        if self._te_gen != gen:
+            self.te_cache, self._te_gen = {}, gen
+        tk = (strat, tuple(cols))
+        if tk not in self.te_cache:
+            t0 = time.time()
+            self.te_cache[tk] = (imp.transform(Xte_m[cols], self.ts_te), time.time() - t0)
+        Xte_t, imp_s = self.te_cache[tk]
         t0 = time.time()
-        Xte_t = imp.transform(Xte_m[cols], self.ts_te)
         pred = m.predict(Xte_t)
-        ev_s = time.time() - t0
+        ev_s = imp_s + time.time() - t0
         rec = {"split": c.split, "inject": inject, "model": model, "seed": seed, "scenario": scen,
                "rate": rate, "strategy": strat,
                "test_missing_cells_pct": round(100 * float(mte.mean()), 3),
                "test_rows_affected_pct": round(100 * float(mte.any(axis=1).mean()), 3),
                "n_features_used": Xte_t.shape[1], "dropped_features": "|".join(dropped),
-               "fit_s": round(fit_s, 2), "eval_s": round(ev_s, 2)}
+               "fit_s": round(fit_s, 2), "eval_s": round(ev_s, 2),
+               "impute_s": round(imp_s, 2), "imputer_fit_s": round(imp_fit_s, 2)}
         rec.update(metrics(self.yte, pred, self.classes, self.major))
         if rate == 0 and strat == "median":
             from sklearn.metrics import confusion_matrix

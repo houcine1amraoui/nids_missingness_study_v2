@@ -31,11 +31,13 @@ def main():
     ap.add_argument("--scenarios", nargs="+",
                     help="mcar | mnar | group:<conn|dns|ssl|http|weird> | burst[:group] | feature:<name>")
     ap.add_argument("--strategies", nargs="+",
-                    help=f"{STRATEGIES} or knn_<N> (KNN with N reference rows)")
+                    help=f"{STRATEGIES}, mice, missforest, dae, or knn_<N> (KNN with N reference rows)")
     ap.add_argument("--inject", nargs="+", help="test | both | train@<rate> (e.g. train@0.3)")
     ap.add_argument("--max-train", type=int)
     ap.add_argument("--knn-ref", type=int)
     ap.add_argument("--burst-window", type=int)
+    ap.add_argument("--strong-fit-rows", type=int,
+                    help="training rows used to fit mice/missforest (default 20000; dae uses >= 50000)")
     ap.add_argument("--device", choices=["auto", "cuda", "cpu"], default="auto",
                     help="GPU for torch KNN, xgb and mlp (auto = CUDA if available)")
     ap.add_argument("--knn-backend", choices=["auto", "torch", "sklearn"], default="auto",
@@ -49,7 +51,7 @@ def main():
         kw = dict(dataset=a.dataset, out_dir=a.out_dir, split=a.split, eval_on=a.eval_on,
                   models=a.models, seeds=a.seeds, rates=a.rates, scenarios=a.scenarios,
                   strategies=a.strategies, inject=a.inject, max_train=a.max_train,
-                  knn_ref=a.knn_ref, burst_window=a.burst_window)
+                  knn_ref=a.knn_ref, burst_window=a.burst_window, strong_fit_rows=a.strong_fit_rows)
         kw.update(device=a.device, knn_backend=a.knn_backend)
         cfg = ExpConfig.from_preset(a.preset, **kw)
         if a.no_class_weight:

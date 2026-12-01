@@ -100,10 +100,10 @@ python scripts/run_experiments.py --dataset "$STUDY/toniot_nf_cap50k.parquet" --
 | | |
 |---|---|
 | Scenarios | `mcar`, `mcar:<group>` (only that group's features), `mnar` (large conn counters more likely missing), `group:<conn,dns,ssl,http,weird>` (log record lost), `burst[:group]` (time-contiguous outage), `feature:<name>` (one feature; rate 1.0 = lost) |
-| Strategies | `mean`, `median`, `hotdeck`, `indicator`, `knn` (`knn_<N>` = N reference rows), `locf`, `native` (HGB; DT/RF with sklearn ≥ 1.4), `drop_retrain` |
+| Strategies | `mean`, `median`, `hotdeck`, `indicator`, `knn` (`knn_<N>` = N reference rows), `locf`, `native` (HGB; DT/RF with sklearn ≥ 1.4), `drop_retrain`; strong imputers `mice` (IterativeImputer + BayesianRidge), `missforest` (IterativeImputer + extra-trees), `dae` (denoising autoencoder, PyTorch) |
 | Models | `dt`, `rf`, `hgb` (scikit-learn, CPU), `xgb`, `mlp` (GPU when available); class_weight=balanced by default |
 | Inject | `test` (clean training, missing at deployment; cached models), `both` (same rate in train + test), `train@<r>` (train at a fixed rate r, test at every rate) |
-| Presets | `quick`, `main`, `train_missing`, `sens_conn_mcar`, `sens_knn_ref`, `sens_mismatch`; every list can be overridden (`--models hgb --seeds 0 1 ...`) |
+| Presets | `quick`, `main`, `train_missing`, `sens_conn_mcar`, `sens_knn_ref`, `sens_mismatch`, `main_gpu`, `strong_quick`, `strong`, `strong_train30`; every list can be overridden (`--models hgb --seeds 0 1 ...`) |
 
 Outputs: `results.csv` (one row per run; resumable), `summary.csv`, `ranking.csv`, `ranking_overall.csv`,
 `curves_*.png`, `diagnostics.json`, `EXPERIMENT_REPORT.md`.
@@ -116,6 +116,8 @@ Outputs: `results.csv` (one row per run; resumable), `summary.csv`, `ranking.csv
 | Component | Runs on | Notes |
 |---|---|---|
 | KNN imputation (`knn`, `knn_<N>`) | **GPU** (PyTorch) when CUDA is available, else scikit-learn | `--knn-backend auto|torch|sklearn`; identical results to scikit-learn with a complete reference set (float32 rounding otherwise) |
+| `dae` imputation | **GPU** (PyTorch) when CUDA is available | 3 hidden layers of 256; trained to reconstruct randomly hidden cells (hiding rate per row ~ U(0, 0.8)) |
+| `mice`, `missforest` imputation | CPU | scikit-learn IterativeImputer, fit on 20k training rows (`--strong-fit-rows`) |
 | `xgb` model | **GPU** (`device="cuda"`) | XGBoost hist trees; handles NaN natively → `native` strategy |
 | `mlp` model | **GPU** (PyTorch) | 2 hidden layers (256, 128), balanced class weights, early stopping |
 | `dt`, `rf`, `hgb` | CPU | scikit-learn has no CUDA support; kept for comparability with finished runs |

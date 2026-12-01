@@ -14,6 +14,8 @@ features as ordinal codes learned on train (unseen category -> -2). Injected mis
                 usually the same class -> LOCF can pass class information; compare with hotdeck.
   native        leave NaN; model handles missing values itself (HGB; DT/RF if sklearn >= 1.4)
   drop_retrain  retrain without features missing in > 50% of test rows; rest -> median
+
+Strong model-based imputers (WP4; see strong_imputers.py): mice, missforest, dae.
 """
 from __future__ import annotations
 
@@ -23,7 +25,10 @@ import numpy as np
 import pandas as pd
 from sklearn.impute import KNNImputer
 
+from .strong_imputers import STRONG, DAEImputer, IterativeStrong
+
 STRATEGIES = ["mean", "median", "hotdeck", "indicator", "knn", "locf", "native", "drop_retrain"]
+ALL_STRATEGIES = STRATEGIES + STRONG
 
 
 def parse_strategy(name: str) -> tuple[str, int | None]:
@@ -31,8 +36,8 @@ def parse_strategy(name: str) -> tuple[str, int | None]:
     m = re.fullmatch(r"knn_(\d+)", name)
     if m:
         return "knn", int(m.group(1))
-    if name not in STRATEGIES:
-        raise ValueError(f"unknown strategy {name!r}; valid: {STRATEGIES} or knn_<N>")
+    if name not in ALL_STRATEGIES:
+        raise ValueError(f"unknown strategy {name!r}; valid: {ALL_STRATEGIES} or knn_<N>")
     return name, None
 
 
@@ -111,8 +116,9 @@ class Imputer:
     knn_backend: 'auto' (PyTorch on CUDA if available, else scikit-learn), 'torch', 'sklearn'."""
 
     def __init__(self, strategy: str, cat_cols: list[str], knn_ref: int = 2000, seed: int = 0,
-                 knn_backend: str = "auto", device: str = "auto"):
+                 knn_backend: str = "auto", device: str = "auto", fit_rows: int = 20000):
         base, n = parse_strategy(strategy)
+        self.fit_rows = fit_rows
         self.s, self.cat = base, set(cat_cols)
         self.knn_ref, self.seed = (n or knn_ref), seed
         from .gpu import cuda_available, resolve_device, torch_available
@@ -122,6 +128,10 @@ class Imputer:
             raise RuntimeError("knn_backend='torch' needs PyTorch")
         self.knn_backend = knn_backend
         self.device = resolve_device(device) if knn_backend == "torch" else "cpu"
+        if base == "dae":
+            if not torch_available():
+                raise RuntimeError("strategy 'dae' needs PyTorch")
+            self.device = resolve_device(device)
 
     def fit(self, X: pd.DataFrame):
         self.cols = list(X.columns)
@@ -141,6 +151,10 @@ class Imputer:
             for c in self.cols:
                 v = X[c].dropna().to_numpy()
                 self.pool[c] = rng.choice(v, min(len(v), 100_000), replace=False) if len(v) else np.array([0.0])
+        if self.s in ("mice", "missforest"):
+            self.model = IterativeStrong(self.s, self.cat, self.seed, self.fit_rows).fit(X)
+        if self.s == "dae":
+            self.model = DAEImputer(self.cat, self.seed, max(self.fit_rows, 50000), self.device).fit(X)
         if self.s == "knn":
             # Prefer complete rows as donors; when training data itself has missingness
             # (inject=both) complete rows can be rare or absent, so fall back to a random
@@ -182,6 +196,13 @@ class Imputer:
             order = np.argsort(ts, kind="stable") if ts is not None else np.arange(len(X))
             Xo = X.iloc[order].ffill()
             return self._simple(Xo).iloc[np.argsort(order)]
+        if self.s in STRONG:
+            rows = X.isna().any(axis=1).to_numpy()
+            out = X.copy()
+            if rows.any():
+                imp = self.model.impute(X[rows].to_numpy("float64"))
+                out.loc[rows] = pd.DataFrame(imp, index=X.index[rows], columns=self.cols)
+            return self._simple(out)
         if self.s == "knn":
             rows = X.isna().any(axis=1).to_numpy()
             out = X.copy()
