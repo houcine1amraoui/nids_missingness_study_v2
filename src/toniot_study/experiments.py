@@ -80,7 +80,19 @@ PRESETS.update({
     "strong_quick": dict(models=["dt", "hgb"], seeds=[0], rates=[0.0, 0.2, 0.4, 0.6],
                          scenarios=["mcar", "group:@primary", "feature:@k1"],
                          strategies=["median", "knn"] + STRONG, inject=["test"]),
-    # WP4b: the same imputers when the training data also has 30% missing cells
+    # WP4b-1: imputer selection by masked validation (validation split only; no test data)
+    "select": dict(models=["dt", "rf", "hgb", "xgb", "mlp"], seeds=[0], eval_on="val",
+                   rates=[0.2, 0.4, 0.6],
+                   scenarios=["mcar", "mnar", "group:@primary", "group:@second", "burst:@primary",
+                              "feature:@k1", "feature:@k2", "feature:@k3"],
+                   strategies=["median", "knn"] + STRONG, inject=["test"]),
+    # WP4b-2: train@0.3 with only half of the training rows masked (complete rows kept)
+    "strong_train30_rows": dict(models=["dt", "hgb", "xgb"], seeds=[0, 1, 2],
+                                rates=[0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6],
+                                scenarios=["mcar", "group:@primary"],
+                                strategies=["median", "knn", "missforest", "dae"],
+                                inject=["train@0.3/rows0.5"]),
+    # WP4: the same imputers when the training data also has 30% missing cells
     "strong_train30": dict(models=["dt", "hgb", "xgb"], seeds=[0, 1, 2],
                            rates=[0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6],
                            scenarios=["mcar", "group:@primary"],
@@ -92,10 +104,17 @@ PRESETS.update({
 def parse_inject(name: str) -> tuple[str, float | None]:
     if name in ("test", "both"):
         return name, None
-    m = re.fullmatch(r"train@([0-9.]+)", name)
+    m = re.fullmatch(r"train@([0-9.]+)(/rows[0-9.]+)?", name)
     if not m:
-        raise ValueError(f"inject must be test | both | train@<rate>, got {name!r}")
+        raise ValueError(f"inject must be test | both | train@<rate>[/rows<frac>], got {name!r}")
     return "train_fixed", float(m.group(1))
+
+
+def inject_rows(name: str) -> float | None:
+    """train@0.3/rows0.5 -> 0.5: only this fraction of training rows receives missing cells,
+    the rest stay complete (so the model also sees fully observed rows)."""
+    m = re.search(r"/rows([0-9.]+)$", name)
+    return float(m.group(1)) if m else None
 
 
 KEY = ["split", "inject", "model", "seed", "scenario", "rate", "strategy"]
@@ -262,6 +281,43 @@ class Runner:
             self.cache[key] = m
         return m, dt
 
+    def _imp_error(self, Xt, cols, mte) -> dict:
+        """Error of the imputed values on the masked cells (true values known):
+        imp_nrmse   RMSE of signed-log values, each feature scaled by its training std (numeric)
+        imp_cat_acc share of masked categorical cells restored to the true code."""
+        out = {"imp_nrmse": np.nan, "imp_cat_acc": np.nan}
+        try:
+            if not hasattr(Xt, "columns") or any(col not in Xt.columns for col in cols):
+                return out
+            if not hasattr(self, "_sl_sd"):
+                y = self.Xtr.astype("float64")
+                y = np.sign(y) * np.log1p(np.abs(y))
+                sd = y.std(axis=0)
+                self._sl_sd = sd.where(sd > 0, 1.0)
+            allc = list(self.enc.columns)
+            idx = [allc.index(col) for col in cols]
+            M = mte[:, idx]
+            if not M.any():
+                return out
+            true = self.Xte[cols].to_numpy("float64")
+            imp = Xt[cols].to_numpy("float64")
+            iscat = np.array([col in self.cat for col in cols])
+            num = M & ~iscat[None, :]
+            if num.any():
+                f = lambda a: np.sign(a) * np.log1p(np.abs(a))  # noqa: E731
+                d = (f(imp) - f(true)) / self._sl_sd[cols].to_numpy()[None, :]
+                v = d[num]
+                v = v[~np.isnan(v)]
+                if len(v):
+                    out["imp_nrmse"] = round(float(np.sqrt(np.mean(v ** 2))), 4)
+            cm = M & iscat[None, :]
+            if cm.any():
+                ok = imp[cm] == true[cm]
+                out["imp_cat_acc"] = round(float(np.mean(ok)), 4)
+        except Exception:  # never let a diagnostic break a run
+            pass
+        return out
+
     def _imputer(self, strat, cols, seed, train_key, Xtr_m):
         """Fitted imputer (cached per training mask) + lazily imputed training matrix."""
         c = self.cfg
@@ -329,11 +385,15 @@ class Runner:
                                             _rng(seed, scen, rate, 0), c.burst_window, self.primary)
                             Xtr_m = apply_mask(self.Xtr, mtr)
                         elif mode == "train_fixed":
-                            tk = (seed, scen, r_train)
+                            tk = (inject, seed, scen, r_train)
                             if self._train_mask_key != tk:
                                 mtr = make_mask(scen, r_train, self.Xtr, self.ts_tr, self.group_of,
                                                 self.num, _rng(seed, scen, r_train, 0), c.burst_window,
                                                 self.primary)
+                                rows = inject_rows(inject)
+                                if rows is not None:
+                                    keep = _rng(seed, scen, r_train, 2).random(len(mtr)) < rows
+                                    mtr = mtr & keep[:, None]
                                 self._train_mask = (mtr, apply_mask(self.Xtr, mtr))
                                 self._train_mask_key = tk
                             mtr, Xtr_m = self._train_mask
@@ -400,8 +460,9 @@ class Runner:
         tk = (strat, tuple(cols))
         if tk not in self.te_cache:
             t0 = time.time()
-            self.te_cache[tk] = (imp.transform(Xte_m[cols], self.ts_te), time.time() - t0)
-        Xte_t, imp_s = self.te_cache[tk]
+            Xt = imp.transform(Xte_m[cols], self.ts_te)
+            self.te_cache[tk] = (Xt, time.time() - t0, self._imp_error(Xt, cols, mte))
+        Xte_t, imp_s, imp_err = self.te_cache[tk]
         t0 = time.time()
         pred = m.predict(Xte_t)
         ev_s = imp_s + time.time() - t0
@@ -411,13 +472,13 @@ class Runner:
                "test_rows_affected_pct": round(100 * float(mte.any(axis=1).mean()), 3),
                "n_features_used": Xte_t.shape[1], "dropped_features": "|".join(dropped),
                "fit_s": round(fit_s, 2), "eval_s": round(ev_s, 2),
-               "impute_s": round(imp_s, 2), "imputer_fit_s": round(imp_fit_s, 2)}
+               "impute_s": round(imp_s, 2), "imputer_fit_s": round(imp_fit_s, 2), **imp_err}
         rec.update(metrics(self.yte, pred, self.classes, self.major))
         if rate == 0 and strat == "median":
             from sklearn.metrics import confusion_matrix
             cm = pd.DataFrame(confusion_matrix(self.yte, pred, labels=self.classes),
                               index=pd.Index(self.classes, name="true"), columns=self.classes)
-            cm.to_csv(self.out / f"confusion_clean_{c.split}_{inject}_{model}_seed{seed}.csv")
+            cm.to_csv(self.out / f"confusion_clean_{c.split}_{inject.replace('/', '_')}_{model}_seed{seed}.csv")
         for k in ("macro_f1", "macro_f1_major", "weighted_f1", "accuracy", "binary_f1", "attack_recall", "normal_fpr"):
             rec[k] = round(float(rec[k]), 5)
         return rec
@@ -495,7 +556,7 @@ def summarize(out_dir: str | Path):
         fig.legend(h, l, loc="lower center", ncol=len(l), fontsize=9)
         fig.suptitle(f"Macro-F1 vs missing rate — model={mdl}, inject={inj}, split={sp}")
         fig.tight_layout(rect=(0, 0.05, 1, 0.97))
-        fn = f"curves_{sp}_{inj}_{mdl}.png"
+        fn = f"curves_{sp}_{str(inj).replace('/', '_')}_{mdl}.png"
         fig.savefig(out / fn, dpi=110); plt.close(fig)
         figs.append(fn)
 
