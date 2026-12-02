@@ -9,6 +9,18 @@ Scenarios (rate = target fraction of affected cells / rows):
                   lose all features (or group g) until ~rate of flows are affected
   mnar            numeric features of the primary group (TON_IoT: conn): larger values more likely missing
                   (p = clip(2*rate*rank, 0, 1); mean ~ rate for rate <= 0.5)
+
+Attacker-induced missingness (WP6; make_adv_mask, needs the labels):
+  adv:<target>[+bg<b>]
+                  rate = attacker budget: the fraction of ATTACK flows whose logged features the
+                  attacker suppresses (normal flows untouched). <target> is what disappears:
+                    top1 | top3 | top5   the k most important features (audit key features)
+                    <group>              every feature of a group (e.g. adv:@primary)
+                    rand30               a random 30% of the cells of each manipulated flow
+                    all                  every feature (only the flow record itself survives)
+                  +bg<b>: the same target features are also missing in a random fraction b of ALL
+                  flows (benign logging failures the attacker can hide among), so "anything missing"
+                  is no longer a give-away.
 """
 from __future__ import annotations
 
@@ -67,6 +79,45 @@ def make_mask(name: str, rate: float, X: pd.DataFrame, ts: np.ndarray, group_of:
     else:
         raise ValueError(f"unknown scenario {name}")
     return m
+
+
+def make_adv_mask(name: str, rate: float, X: pd.DataFrame, y, group_of: dict, key_features: list,
+                  rng: np.random.Generator, normal_label: str = "normal"):
+    """Attacker-induced mask -> (mask, manipulated_rows). See module docstring."""
+    n, cols = len(X), list(X.columns)
+    m = np.zeros((n, len(cols)), dtype=bool)
+    kind, arg = parse_scenario(name)
+    if kind != "adv" or not arg:
+        raise ValueError(f"not an adversarial scenario: {name}")
+    target, _, bg = arg.partition("+")
+    b = float(bg[2:]) if bg.startswith("bg") else 0.0
+    col_idx = {c: i for i, c in enumerate(cols)}
+    rand_frac = None
+    if target in ("top1", "top2", "top3", "top4", "top5"):
+        k = int(target[3:])
+        feats = [f for f in key_features if f in col_idx][:k]
+        if len(feats) < k:
+            raise ValueError(f"{target}: only {len(feats)} key features available")
+        tgt = [col_idx[f] for f in feats]
+    elif target == "all":
+        tgt = list(range(len(cols)))
+    elif target.startswith("rand"):
+        rand_frac = int(target[4:]) / 100
+        tgt = list(range(len(cols)))
+    else:
+        tgt = [col_idx[c] for c in cols if group_of.get(c) == target]
+        if not tgt:
+            raise ValueError(f"adv target '{target}' is neither top<k>, all, rand<p> nor a group")
+    yv = np.asarray(y).astype(str)
+    attack = yv != normal_label
+    adv_rows = attack & (rng.random(n) < rate) if rate > 0 else np.zeros(n, bool)
+    bg_rows = rng.random(n) < b if b > 0 else np.zeros(n, bool)
+    rows = adv_rows | bg_rows
+    if rand_frac is None:
+        m[np.ix_(rows, tgt)] = True
+    else:
+        m[rows] = rng.random((int(rows.sum()), len(cols))) < rand_frac
+    return m, adv_rows
 
 
 def apply_mask(X: pd.DataFrame, mask: np.ndarray) -> pd.DataFrame:

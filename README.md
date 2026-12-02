@@ -102,8 +102,14 @@ python scripts/run_experiments.py --dataset "$STUDY/toniot_nf_cap50k.parquet" --
 | Scenarios | `mcar`, `mcar:<group>` (only that group's features), `mnar` (large conn counters more likely missing), `group:<conn,dns,ssl,http,weird>` (log record lost), `burst[:group]` (time-contiguous outage), `feature:<name>` (one feature; rate 1.0 = lost) |
 | Strategies | `mean`, `median`, `hotdeck`, `indicator`, `knn` (`knn_<N>` = N reference rows), `locf`, `native` (HGB; DT/RF with sklearn ≥ 1.4), `drop_retrain`; strong imputers `mice` (IterativeImputer + BayesianRidge), `missforest` (IterativeImputer + extra-trees), `dae` (denoising autoencoder, PyTorch) |
 | Models | `dt`, `rf`, `hgb` (scikit-learn, CPU), `xgb`, `mlp` (GPU when available); class_weight=balanced by default |
-| Inject | `test` (clean training, missing at deployment; cached models), `both` (same rate in train + test), `train@<r>` (train at a fixed rate r, test at every rate), `train@<r>/rows<f>` (only a fraction f of training rows get missing cells) |
-| Presets | `quick`, `main`, `train_missing`, `sens_conn_mcar`, `sens_knn_ref`, `sens_mismatch`, `main_gpu`, `strong_quick`, `strong`, `strong_train30`, `select` (masked validation on the val split), `strong_train30_rows`; every list can be overridden (`--models hgb --seeds 0 1 ...`) |
+| Inject | `test` (clean training, missing at deployment; cached models), `both` (same rate in train + test), `train@<r>` (train at a fixed rate r, test at every rate), `train@<r>/rows<f>` (only a fraction f of training rows get missing cells), `train@<r>[/rows<f>]/<scenario>` (training missingness from another scenario, e.g. `train@0.3/rows0.5/mcar`) |
+| Presets | `quick`, `main`, `train_missing`, `sens_conn_mcar`, `sens_knn_ref`, `sens_mismatch`, `main_gpu`, `strong_quick`, `strong`, `strong_train30`, `select` (masked validation on the val split), `strong_train30_rows`, `adv_quick`, `adv`, `adv_defence` (attacker-induced missingness); every list can be overridden (`--models hgb --seeds 0 1 ...`) |
+
+Attacker-induced missingness (WP6): scenarios `adv:<target>[+bg<b>]` — rate is the attacker budget (fraction of
+attack flows whose logged features are suppressed; normal flows untouched); target `top1|top3|top5` (audit key
+features), a group name (`@primary`), `all`, or `rand30`; `+bg0.1` makes the same features fail in 10% of all flows.
+Extra columns: `adv_n_manipulated`, `adv_evasion_pct` (manipulated attack flows predicted normal), `adv_correct_pct`,
+`alarm_attack_recall` / `alarm_normal_fpr` (model OR "flag any flow with a missing cell").
 
 Imputer selection: `scripts/selection_report.py --val-dir <select run> --test-dir <strong run>` picks the imputer from
 validation results only and scores the pick on the test results (regret vs the best imputer, gain vs always-KNN).

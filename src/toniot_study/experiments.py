@@ -24,7 +24,7 @@ import sklearn
 from sklearn.metrics import accuracy_score, f1_score, recall_score
 
 from .features import KEY_FEATURES, LABEL, TARGET
-from .missingness import make_mask, apply_mask
+from .missingness import apply_mask, make_adv_mask, make_mask
 from .recovery import STRATEGIES, Encoder, Imputer, parse_strategy
 from .strong_imputers import STRONG
 from .models import MODELS, make_model as _make_model
@@ -80,6 +80,26 @@ PRESETS.update({
     "strong_quick": dict(models=["dt", "hgb"], seeds=[0], rates=[0.0, 0.2, 0.4, 0.6],
                          scenarios=["mcar", "group:@primary", "feature:@k1"],
                          strategies=["median", "knn"] + STRONG, inject=["test"]),
+    # WP6: attacker-induced missingness. rate = attacker budget (fraction of attack flows whose
+    # logged features are suppressed); +bg0.1 = the same features also fail in 10% of all flows
+    "adv": dict(models=["dt", "rf", "hgb", "xgb", "mlp"], seeds=[0, 1, 2],
+                rates=[0.0, 0.25, 0.5, 0.75, 1.0],
+                scenarios=["adv:top1", "adv:top3", "adv:top5", "adv:@primary", "adv:all", "adv:rand30",
+                           "adv:top3+bg0.1", "adv:@primary+bg0.1"],
+                strategies=["median", "knn", "missforest", "dae", "indicator", "native"],
+                inject=["test"], feature_full_loss=False),
+    "adv_quick": dict(models=["dt", "hgb"], seeds=[0], rates=[0.0, 0.5, 1.0],
+                      scenarios=["adv:top3", "adv:@primary+bg0.1"],
+                      strategies=["median", "knn", "indicator", "native"], inject=["test"],
+                      feature_full_loss=False),
+    # WP6 defences: (a) training with benign-style MCAR missingness (the defender does not know the
+    # attack), (b) training with the attacker's own pattern at budget 50% (defender anticipates it)
+    "adv_defence": dict(models=["dt", "hgb", "xgb"], seeds=[0, 1, 2],
+                        rates=[0.0, 0.25, 0.5, 0.75, 1.0],
+                        scenarios=["adv:top3", "adv:@primary", "adv:all", "adv:top3+bg0.1",
+                                   "adv:@primary+bg0.1"],
+                        strategies=["median", "missforest", "dae", "indicator", "native"],
+                        inject=["train@0.3/rows0.5/mcar", "train@0.5"], feature_full_loss=False),
     # WP4b-1: imputer selection by masked validation (validation split only; no test data)
     "select": dict(models=["dt", "rf", "hgb", "xgb", "mlp"], seeds=[0], eval_on="val",
                    rates=[0.2, 0.4, 0.6],
@@ -104,16 +124,24 @@ PRESETS.update({
 def parse_inject(name: str) -> tuple[str, float | None]:
     if name in ("test", "both"):
         return name, None
-    m = re.fullmatch(r"train@([0-9.]+)(/rows[0-9.]+)?", name)
+    m = re.fullmatch(r"train@([0-9.]+)(/rows[0-9.]+)?(/[A-Za-z@:+0-9._]+)?", name)
     if not m:
-        raise ValueError(f"inject must be test | both | train@<rate>[/rows<frac>], got {name!r}")
+        raise ValueError(f"inject must be test | both | train@<rate>[/rows<frac>][/<scenario>], got {name!r}")
     return "train_fixed", float(m.group(1))
+
+
+def inject_train_scenario(name: str) -> str | None:
+    """train@0.3/rows0.5/mcar -> 'mcar': the training mask uses this scenario instead of the test
+    scenario (e.g. benign-style MCAR in training, attacker-induced missingness at test time)."""
+    parts = name.split("/")
+    rest = [p for p in parts[1:] if not p.startswith("rows")]
+    return rest[0] if rest else None
 
 
 def inject_rows(name: str) -> float | None:
     """train@0.3/rows0.5 -> 0.5: only this fraction of training rows receives missing cells,
     the rest stay complete (so the model also sees fully observed rows)."""
-    m = re.search(r"/rows([0-9.]+)$", name)
+    m = re.search(r"/rows([0-9.]+)(/|$)", name)
     return float(m.group(1)) if m else None
 
 
@@ -267,7 +295,10 @@ class Runner:
                 return self.key[i]
             return tok
         kind, _, arg = scen.partition(":")
-        return f"{kind}:{rep(arg)}" if arg else kind
+        if not arg:
+            return kind
+        tgt, plus, extra = arg.partition("+")  # adv:@primary+bg0.1
+        return f"{kind}:{rep(tgt)}{plus}{extra}"
 
     # ------------------------------------------------------------------
     def _fit(self, model, seed, Xtr_t, ytr, key=None):
@@ -280,6 +311,33 @@ class Runner:
         if key is not None:
             self.cache[key] = m
         return m, dt
+
+    def _adv_metrics(self, pred, mte) -> dict:
+        """Evasion on the attacker-manipulated flows + a 'missingness alarm' baseline.
+        adv_evasion_pct     manipulated attack flows predicted 'normal' (%)
+        adv_correct_pct     manipulated attack flows given their true class (%)
+        alarm_*             model OR 'flag every flow with a missing cell' (binary attack recall /
+                            normal FPR): what a log-gap alert adds on top of the model"""
+        yt = np.asarray(self.yte).astype(str)
+        p = np.asarray(pred).astype(str)
+        out = {"adv_n_manipulated": 0, "adv_evasion_pct": np.nan, "adv_correct_pct": np.nan}
+        rows = getattr(self, "_adv_rows", None)
+        if rows is not None and rows.any():
+            out["adv_n_manipulated"] = int(rows.sum())
+            out["adv_evasion_pct"] = round(100 * float(np.mean(p[rows] == "normal")), 3)
+            out["adv_correct_pct"] = round(100 * float(np.mean(p[rows] == yt[rows])), 3)
+        flag = mte.any(axis=1) | (p != "normal")
+        att = yt != "normal"
+        out["alarm_attack_recall"] = round(float(flag[att].mean()), 5) if att.any() else np.nan
+        out["alarm_normal_fpr"] = round(float(flag[~att].mean()), 5) if (~att).any() else np.nan
+        return out
+
+    def _mask(self, scen, rate, X, ts, y, rng):
+        """-> (mask, manipulated attack rows or None)."""
+        if scen.startswith("adv:"):
+            return make_adv_mask(scen, rate, X, y, self.group_of, self.key, rng)
+        return make_mask(scen, rate, X, ts, self.group_of, self.num, rng, self.cfg.burst_window,
+                         self.primary), None
 
     def _imp_error(self, Xt, cols, mte) -> dict:
         """Error of the imputed values on the masked cells (true values known):
@@ -376,23 +434,23 @@ class Runner:
             for seed in c.seeds:
                 for scen in c.scenarios:
                     for rate in self._rates(scen):
-                        mte = make_mask(scen, rate, self.Xte, self.ts_te, self.group_of, self.num,
-                                        _rng(seed, scen, rate, 1), c.burst_window, self.primary)
+                        mte, self._adv_rows = self._mask(scen, rate, self.Xte, self.ts_te, self.yte,
+                                                         _rng(seed, scen, rate, 1))
                         Xte_m = apply_mask(self.Xte, mte)
                         mode, r_train = parse_inject(inject)
                         if mode == "both":
-                            mtr = make_mask(scen, rate, self.Xtr, self.ts_tr, self.group_of, self.num,
-                                            _rng(seed, scen, rate, 0), c.burst_window, self.primary)
+                            mtr, _ = self._mask(scen, rate, self.Xtr, self.ts_tr, self.ytr,
+                                                _rng(seed, scen, rate, 0))
                             Xtr_m = apply_mask(self.Xtr, mtr)
                         elif mode == "train_fixed":
-                            tk = (inject, seed, scen, r_train)
+                            scen_tr = self._resolve(inject_train_scenario(inject) or scen)
+                            tk = (inject, seed, scen_tr, r_train)
                             if self._train_mask_key != tk:
-                                mtr = make_mask(scen, r_train, self.Xtr, self.ts_tr, self.group_of,
-                                                self.num, _rng(seed, scen, r_train, 0), c.burst_window,
-                                                self.primary)
+                                mtr, _ = self._mask(scen_tr, r_train, self.Xtr, self.ts_tr, self.ytr,
+                                                    _rng(seed, scen_tr, r_train, 0))
                                 rows = inject_rows(inject)
                                 if rows is not None:
-                                    keep = _rng(seed, scen, r_train, 2).random(len(mtr)) < rows
+                                    keep = _rng(seed, scen_tr, r_train, 2).random(len(mtr)) < rows
                                     mtr = mtr & keep[:, None]
                                 self._train_mask = (mtr, apply_mask(self.Xtr, mtr))
                                 self._train_mask_key = tk
@@ -435,18 +493,19 @@ class Runner:
         elif mode == "both":
             train_key = (inject, seed, scen, rate)
         else:
-            train_key = (inject, seed, scen)
+            train_key = (inject, seed, inject_train_scenario(inject) or scen)
         imp, imp_fit_s, imp_ref = self._imputer(strat, cols, seed, train_key, Xtr_m)
         if mode == "train_fixed":
             # model depends only on the (fixed) training mask -> cache it across test rates
-            pk = ("pair", inject, model, seed, scen, strat, tuple(cols))
+            pk = ("pair", inject, model, seed, inject_train_scenario(inject) or scen, strat, tuple(cols))
             if pk in self.cache:
                 m = self.cache[pk]
                 fit_s = 0.0
             else:
                 m, fit_s = self._fit(model, seed, imp_ref["Xtr_t"](), self.ytr, None)
+                tr_scen = inject_train_scenario(inject) or scen
                 self.cache = {k: v for k, v in self.cache.items()
-                              if not (k[0] == "pair" and k[4] != scen)}  # keep memory bounded
+                              if not (k[0] == "pair" and k[4] != tr_scen)}  # keep memory bounded
                 self.cache[pk] = m
         else:
             cache_key = (model, seed, tuple(cols), base_strat == "indicator") if mode == "test" else None
@@ -474,6 +533,7 @@ class Runner:
                "fit_s": round(fit_s, 2), "eval_s": round(ev_s, 2),
                "impute_s": round(imp_s, 2), "imputer_fit_s": round(imp_fit_s, 2), **imp_err}
         rec.update(metrics(self.yte, pred, self.classes, self.major))
+        rec.update(self._adv_metrics(pred, mte))
         if rate == 0 and strat == "median":
             from sklearn.metrics import confusion_matrix
             cm = pd.DataFrame(confusion_matrix(self.yte, pred, labels=self.classes),
