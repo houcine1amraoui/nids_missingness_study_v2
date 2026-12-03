@@ -62,6 +62,19 @@ def meta(root: Path, ds: str) -> dict:
     return json.loads(f[0].read_text()) if f else {}
 
 
+def audit_of(root, ds) -> dict:
+    """Leakage audit of a dataset: from its build metadata, else from a rebuild kept for the audit
+    (e.g. <root>/toniot/audit_rebuild/*.meta.json; TON_IoT's original build predates the audit)."""
+    m = meta(root, ds)
+    if m.get("audit"):
+        return m["audit"]
+    for f in sorted((root / ds).glob("*/*.meta.json")):
+        a = json.loads(f.read_text()).get("audit")
+        if a:
+            return a
+    return {}
+
+
 def primary_group(root, ds) -> str:
     """Primary feature group from the build metadata (older TON_IoT builds predate the field: conn)."""
     return meta(root, ds).get("primary_group") or "conn"
@@ -431,7 +444,7 @@ def table_datasets(root):
     for ds, name in DATASETS.items():
         m = meta(root, ds)
         sp = m.get("split_sizes", {}).get("split_chrono", {})
-        pr = m.get("audit", {}).get("probes", {})
+        pr = audit_of(root, ds).get("probes", {})
         diag = root / ds / "exp_strong" / "diagnostics.json"
         clus = json.loads(diag.read_text()).get("eval_pct_flows_whose_previous_flow_has_same_class") if diag.exists() else None
         rows.append(dict(dataset=name, classes=len(m.get("final_rows_per_class", {})),
@@ -502,9 +515,14 @@ def table_rows_vs_all(root):
 
 
 def table_random_split(root):
+    """Clean macro-F1, random vs chronological split. Prefers `exp_random_clean` (5 models x 3 seeds, random
+    split) against `exp_strong` at 0% missing (same models and seeds, chronological split); falls back to
+    `exp_main_random` vs `exp_main`."""
     out = []
     for ds, name in DATASETS.items():
-        r = load(root, ds, "exp_main_random"); c = load(root, ds, "exp_main")
+        r, c, src = load(root, ds, "exp_random_clean"), load(root, ds, "exp_strong"), "exp_random_clean vs exp_strong"
+        if r is None:
+            r, c, src = load(root, ds, "exp_main_random"), load(root, ds, "exp_main"), "exp_main_random vs exp_main"
         if r is None or c is None:
             continue
         rc = r[(r.rate == 0) & (r.strategy == "median") & (r.scenario == "mcar")]
@@ -514,7 +532,7 @@ def table_random_split(root):
         for mdl, g in j.groupby("model"):
             out.append(dict(dataset=name, model=MODEL_NAMES[mdl], n_seeds=len(g), random_split=g.macro_f1_random.mean(),
                             chronological=g.macro_f1_chrono.mean(),
-                            inflation=(g.macro_f1_random - g.macro_f1_chrono).mean()))
+                            inflation=(g.macro_f1_random - g.macro_f1_chrono).mean(), source=src))
     return pd.DataFrame(out)
 
 

@@ -100,6 +100,10 @@ PRESETS.update({
                                    "adv:@primary+bg0.1"],
                         strategies=["median", "missforest", "dae", "indicator", "native"],
                         inject=["train@0.3/rows0.5/mcar", "train@0.5"], feature_full_loss=False),
+    # WP7 gap: clean macro-F1 on the random split for every model and seed (compare with exp_strong
+    # rate 0 on the chronological split -> random-split inflation)
+    "random_clean": dict(models=["dt", "rf", "hgb", "xgb", "mlp"], seeds=[0, 1, 2], rates=[0.0],
+                         scenarios=["mcar"], strategies=["median"], inject=["test"], split="random"),
     # WP4b-1: imputer selection by masked validation (validation split only; no test data)
     "select": dict(models=["dt", "rf", "hgb", "xgb", "mlp"], seeds=[0], eval_on="val",
                    rates=[0.2, 0.4, 0.6],

@@ -20,7 +20,9 @@ python scripts/diad_label_check.py --data-root $DIAD --out $OUT/cic_iot_diad24/d
 python scripts/build_dataset.py --dataset cic_diad_clean --data-root $DIAD --out $OUT/cic_iot_diad24/diad_nf_cap50k.parquet
 ```
 Defaults: 50,000 flows per class, seed 42, conflicting vectors kept. Each build writes `<name>.meta.json` and
-`<name>.audit.md` (the leakage and signal audit).
+`<name>.audit.md` (the leakage and signal audit). The original TON_IoT build predates the built-in audit: rebuild it
+with the same settings into `$OUT/toniot/audit_rebuild/` (notebook 02, section "WP7 gaps"), check that it is
+row-identical to the experiment dataset, and the figure script reads the audit from there.
 
 ## 3. Experiments
 
@@ -31,7 +33,8 @@ Every run is appended to `<folder>/results.csv`; re-running a command resumes wh
 |---|---|---|
 | `exp_main` | `main --models dt`, then `hgb`, then `rf` | 8 simple strategies × 11 scenarios, clean training |
 | `exp_main_gpu` | `main_gpu --device cuda` | same for XGBoost and the MLP |
-| `exp_main_random` | `main --split random` (TON_IoT: `--models hgb --seeds 0`) | random-split comparison |
+| `exp_random_clean` | `random_clean` | clean macro-F1 on the random split, 5 models × 3 seeds (Table 4) |
+| `exp_main_random` | `main --split random` (TON_IoT: `--models hgb --seeds 0`) | full random-split grid (robustness of the rankings) |
 | `exp_train_missing` | `train_missing` | missingness in training and test at the same rate |
 | `sens_mismatch` | `sens_mismatch` | train at 30%, test at 0–60% |
 | `sens_conn_mcar`, `sens_knn_ref` | (TON_IoT only) | sensitivity checks |
