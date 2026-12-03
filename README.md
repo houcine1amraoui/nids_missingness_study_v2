@@ -167,3 +167,8 @@ scripts/run_audit.py
 notebooks/01_inventory_audit.ipynb
 tools/make_mock_toniot.py
 ```
+
+## Paper figures, tables and statistics (WP7)
+`python scripts/paper_figures.py --outputs <outputs root> --out paper/` regenerates every figure (fig1–fig7), table
+(table1–table10) and statistical test from the experiment outputs. See `REPRODUCE.md` for the full pipeline, from the
+raw datasets to the paper, and `scripts/env_report.py` to record the software versions.
