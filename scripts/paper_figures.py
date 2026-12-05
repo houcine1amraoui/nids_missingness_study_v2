@@ -97,6 +97,16 @@ def boot_ci(d, n=2000, seed=0):
     return np.percentile(m, [2.5, 97.5])
 
 
+def cluster_boot_ci(d, clusters, n=4000, seed=0):
+    """Bootstrap 95% CI of the mean of d, resampling whole clusters (e.g. scenarios),
+    so that rows sharing a scenario (rates, seeds, models) are not treated as independent."""
+    d = np.asarray(d, float); clusters = np.asarray(clusters)
+    keys = pd.unique(clusters)
+    sums = np.array([d[clusters == k].sum() for k in keys]); cnts = np.array([(clusters == k).sum() for k in keys])
+    idx = np.random.default_rng(seed).integers(0, len(keys), (n, len(keys)))
+    return np.percentile(sums[idx].sum(1) / cnts[idx].sum(1), [2.5, 97.5])
+
+
 def holm(p):
     p = np.asarray(p, float)
     o = np.argsort(p)
@@ -157,12 +167,13 @@ def paired_vs_knn(s, others=("missforest", "dae", "mice")):
             continue
         q = piv.loc[mdl]
         for st in others:
-            d = (q[st] - q["knn"]).dropna().to_numpy()
-            lo, hi = boot_ci(d)
-            nz = d[d != 0]
-            p = wilcoxon(nz).pvalue if len(nz) > 0 else 1.0
-            rows.append(dict(model=mdl, strategy=st, n=len(d), mean=d.mean(), ci_lo=lo, ci_hi=hi,
-                             win_pct=100 * np.mean(d > 0), p=p))
+            dd = (q[st] - q["knn"]).dropna()
+            d = dd.to_numpy(); sc = dd.index.get_level_values("scenario")
+            lo, hi = cluster_boot_ci(d, sc)          # clusters = scenarios
+            dc = dd.groupby(level="scenario").mean().to_numpy()
+            p = wilcoxon(dc).pvalue if np.any(dc != 0) else 1.0
+            rows.append(dict(model=mdl, strategy=st, n=len(d), n_clusters=len(dc), mean=d.mean(), ci_lo=lo,
+                             ci_hi=hi, win_pct=100 * np.mean(d > 0), p=p))
     return pd.DataFrame(rows)
 
 
@@ -369,7 +380,7 @@ def fig6_attack(at):
             sp.set_visible(False)
         ax.tick_params(length=0)
     cb = fig.colorbar(im, ax=axes, fraction=0.025, pad=0.02)
-    cb.set_label("attacker-added evasion\n(percentage points, ≥ 0 shown)")
+    cb.set_label("attacker-added evasion (pp)\nnegative values coloured as 0")
     axes[0].set_ylabel("features suppressed")
     return fig
 
@@ -472,14 +483,17 @@ def table_baselines(root):
 
 
 def table_stats(root, tabs2):
+    """Friedman over (model, scenario) blocks (means over seeds and rates) and pooled paired
+    differences to KNN with scenario-cluster bootstrap CIs and Wilcoxon tests on (model, scenario) means."""
     rows = []
     for ds, name in DATASETS.items():
         s = load(root, ds, "exp_strong")
         piv = s[s.rate > 0].pivot_table(index=["model", "seed", "scenario", "rate"], columns="strategy",
                                         values="macro_f1")[IMPUTERS].dropna()
-        fr = friedmanchisquare(*[piv[c] for c in IMPUTERS])
-        rk = piv.rank(axis=1, ascending=False).mean()
-        rows.append(dict(dataset=name, test="Friedman, 5 imputers", n_blocks=len(piv), statistic=fr.statistic,
+        cl = piv.groupby(level=["model", "scenario"]).mean()
+        fr = friedmanchisquare(*[cl[c] for c in IMPUTERS])
+        rk = cl.rank(axis=1, ascending=False).mean()
+        rows.append(dict(dataset=name, test="Friedman, 5 imputers", n_blocks=len(cl), statistic=fr.statistic,
                          p=fr.pvalue, **{f"rank_{k}": rk[k] for k in IMPUTERS}))
     fried = pd.DataFrame(rows)
     pw = []
@@ -489,12 +503,17 @@ def table_stats(root, tabs2):
         piv = s[s.rate > 0].pivot_table(index=["model", "seed", "scenario", "rate"], columns="strategy",
                                         values="macro_f1")
         for st in ("missforest", "dae", "mice"):
-            d = (piv[st] - piv["knn"]).dropna().to_numpy()
-            lo, hi = boot_ci(d)
-            pw.append(pd.DataFrame([dict(dataset=name, model="all", strategy=st, n=len(d), mean=d.mean(), ci_lo=lo,
-                                         ci_hi=hi, win_pct=100 * np.mean(d > 0), p=wilcoxon(d[d != 0]).pvalue)]))
+            dd = (piv[st] - piv["knn"]).dropna()
+            lo, hi = cluster_boot_ci(dd.to_numpy(), dd.index.get_level_values("scenario"))
+            dc = dd.groupby(level=["model", "scenario"]).mean().to_numpy()
+            pw.append(pd.DataFrame([dict(dataset=name, model="all", strategy=st, n=len(dd), n_clusters=len(dc),
+                                         mean=dd.mean(), ci_lo=lo, ci_hi=hi, win_pct=100 * np.mean(dc > 0),
+                                         p=wilcoxon(dc).pvalue)]))
     pw = pd.concat(pw, ignore_index=True)
-    pw["p_holm"] = holm(pw.p)
+    pooled = pw.model == "all"
+    pw["p_holm"] = np.nan
+    pw.loc[pooled, "p_holm"] = holm(pw.loc[pooled, "p"])      # family: the 9 pooled comparisons
+    pw.loc[~pooled, "p_holm"] = holm(pw.loc[~pooled, "p"])    # family: the 45 per-model comparisons
     return fried, pw
 
 
@@ -504,11 +523,16 @@ def table_rows_vs_all(root):
         a = load(root, ds, "exp_strong_train30"); b = load(root, ds, "exp_strong_train30_rows")
         k = ["model", "seed", "scenario", "rate", "strategy"]
         j = a.merge(b, on=k, suffixes=("_all", "_half"))
-        for lab, sel in [("clean test traffic", j.rate == 0), ("test missing 40-60%", j.rate >= 0.4)]:
-            d = (j[sel].macro_f1_half - j[sel].macro_f1_all).to_numpy()
-            lo, hi = boot_ci(d)
-            out.append(dict(dataset=name, test_condition=lab, n=len(d), mean_diff=d.mean(), ci_lo=lo, ci_hi=hi,
-                            half_better_pct=100 * np.mean(d > 0), p=wilcoxon(d[d != 0]).pvalue))
+        for lab, sel, clu in [("clean test traffic", j.rate == 0, ["model", "strategy"]),
+                              ("test missing 40-60%", j.rate >= 0.4, ["model", "scenario"])]:
+            q = j[sel]
+            d = (q.macro_f1_half - q.macro_f1_all).to_numpy()
+            cl = q[clu].astype(str).agg("|".join, axis=1).to_numpy()
+            lo, hi = cluster_boot_ci(d, cl)
+            dc = pd.Series(d).groupby(cl).mean().to_numpy()
+            out.append(dict(dataset=name, test_condition=lab, n=len(d), n_clusters=len(dc), mean_diff=d.mean(),
+                            ci_lo=lo, ci_hi=hi, half_better_pct=100 * np.mean(d > 0),
+                            p=wilcoxon(dc[dc != 0]).pvalue))
     t = pd.DataFrame(out)
     t["p_holm"] = holm(t.p)
     return t

@@ -22,7 +22,7 @@ def main():
     ap.add_argument("--dataset", required=False)
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--preset", choices=list(PRESETS), default="quick")
-    ap.add_argument("--split", choices=["chrono", "random"])
+    ap.add_argument("--split", choices=["chrono", "random", "global"])
     ap.add_argument("--eval-on", choices=["test", "val"])
     ap.add_argument("--models", nargs="+", choices=["dt", "rf", "hgb", "xgb", "mlp"],
                     help="dt/rf/hgb: scikit-learn (CPU); xgb/mlp: GPU when available")

@@ -156,7 +156,7 @@ KEY = ["split", "inject", "model", "seed", "scenario", "rate", "strategy"]
 class ExpConfig:
     dataset: str
     out_dir: str
-    split: str = "chrono"                 # chrono | random
+    split: str = "chrono"                 # chrono | random | global (one time cut for all classes)
     eval_on: str = "test"                 # test | val
     models: list = field(default_factory=lambda: ["dt", "hgb"])
     seeds: list = field(default_factory=lambda: [0])
@@ -251,11 +251,21 @@ class Runner:
             log(f"Scenarios resolved: {dict(zip(c.scenarios, resolved))}")
         c.scenarios = list(dict.fromkeys(resolved))
         sc = f"split_{c.split}"
+        if c.split == "global" and sc not in df:
+            # one time cut for all classes: earliest 70% of flows train, next 15% val, latest 15% test
+            order = df.sort_values("ts", kind="stable").index
+            n = len(order); a, b = int(round(0.70 * n)), int(round(0.85 * n))
+            df[sc] = "train"
+            df.loc[order[a:b], sc] = "val"
+            df.loc[order[b:], sc] = "test"
+            missing = set(df[TARGET].unique()) - set(df.loc[df[sc] == c.eval_on, TARGET].unique())
+            if missing:
+                log(f"WARNING: global split leaves these classes out of '{c.eval_on}': {sorted(missing)}")
         tr, te = df[df[sc] == "train"], df[df[sc] == c.eval_on]
         if c.max_train and len(tr) > c.max_train:
             frac = c.max_train / len(tr)
             sh = tr.sample(frac=1.0, random_state=0)
-            quota = (sh[TARGET].map(sh[TARGET].value_counts()) * frac).round().clip(lower=1)
+            quota = (sh[TARGET].map(sh[TARGET].value_counts()).astype(float) * frac).round().clip(lower=1)
             tr = sh[sh.groupby(TARGET, observed=True).cumcount() < quota].sort_index()
         self.enc = Encoder(self.num, self.cat).fit(tr)
         self.Xtr, self.Xte = self.enc.transform(tr), self.enc.transform(te)
